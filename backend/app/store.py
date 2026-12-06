@@ -1,4 +1,8 @@
-"""Durable module records; a write transaction holds its snapshot through validation."""
+"""Durable module records; a write transaction holds its snapshot through validation.
+
+一个写事务可以同时覆盖多个模块：edit_many 在同一连接/同一事务里加载多个模块的
+记录，提交时统一写回，避免嵌套 edit() 各开连接造成的 SQLite 锁库。
+"""
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -10,10 +14,24 @@ import sqlite3
 from app.seed import SEED_ROWS
 
 
+class _Transaction:
+    """活动写事务：共享一个连接，持有多个模块的可变记录。"""
+
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        self.records: dict[str, list] = {}
+
+    def load(self, module: str) -> list:
+        if module not in self.records:
+            self.records[module] = Store.read(self.db, module)
+        return self.records[module]
+
+
 class Store:
     def __init__(self):
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # ContextVar 持有当前活动事务（_Transaction）或 None。
         self.active = ContextVar("workbench_transaction", default=None)
         with closing(self.connect()) as db, db:
             db.execute(
@@ -31,19 +49,35 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit_many(self, *modules: str):
+        """在单个事务里读写多个模块，提交时统一写回。"""
+        txn = self.active.get()
+        if txn is not None:
+            # 复用外层事务：外层提交时统一落库，这里不重复开事务。
+            for module in modules:
+                txn.load(module)
+            yield txn
+            return
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            txn = _Transaction(db)
+            for module in modules:
+                txn.load(module)
+            token = self.active.set(txn)
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield txn
+                for module, records in txn.records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records, ensure_ascii=False), module),
+                    )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit(self, module):
+        with self.edit_many(module) as txn:
+            yield txn
 
     @staticmethod
     def read(db, module):
@@ -56,10 +90,12 @@ class Store:
         return sorted(SEED_ROWS)
 
     def rows(self, module):
-        active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        txn = self.active.get()
+        if txn:
+            # 事务内：已加载模块返回其可变记录，其余模块在同一连接上读快照。
+            if module in txn.records:
+                return txn.records[module]
+            return self.read(txn.db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
